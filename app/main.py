@@ -1,6 +1,6 @@
 """
 Multi-Source RAG + Text-to-SQL API
-FastAPI application with document RAG and natural language to SQL capabilities.
+FastAPI application with document RAG and natural language to SQL capabilities
 """
 
 from typing import Optional
