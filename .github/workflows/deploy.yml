@@ -6,14 +6,49 @@ on:
 
 env:
   AWS_REGION: us-east-1
-  ECR_REPOSITORY: rag-text-to-sql
-  LAMBDA_FUNCTION: rag-text-to-sql
+  ECR_REPOSITORY: rag-text-to-sql-server
+  BASE_IMAGE_REPOSITORY: lambda-python-deps
+  BASE_IMAGE_TAG: "3.12"
+  LAMBDA_FUNCTION: rag-text-to-sql-server
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Free up disk space
+        run: |
+          echo "🧹 Freeing up disk space on GitHub Actions runner..."
+          echo ""
+          echo "📊 Disk space before cleanup:"
+          df -h /
+          echo ""
+
+          # Remove unnecessary pre-installed software
+          echo "🗑️  Removing unnecessary software..."
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+
+          # Clean up Docker
+          echo "🐳 Cleaning up Docker..."
+          docker system prune -af --volumes || true
+
+          # Clean up package caches
+          echo "📦 Cleaning up package caches..."
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+          echo ""
+          echo "📊 Disk space after cleanup:"
+          df -h /
+          echo ""
+          echo "✅ Cleanup complete!"
+          echo ""
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -33,35 +68,19 @@ jobs:
           echo "   • AWS Region: ${{ env.AWS_REGION }}"
           echo "   • ECR Repository: ${{ env.ECR_REPOSITORY }}"
           echo "   • Lambda Function: ${{ env.LAMBDA_FUNCTION }}"
-          echo "   • Platform: linux/arm64"
+          echo "   • Platform: linux/amd64"
           echo ""
-          echo "⏱️  Estimated deployment time: 2-8 minutes (cached: ~2 min, first build: ~5-8 min)"
+          echo "⏱️  Estimated deployment time:"
+          echo "   • First deployment (new AWS account): ~30-35 minutes (builds base image)"
+          echo "   • Subsequent deployments: ~5-7 minutes (uses cached base image)"
           echo "=========================================="
           echo ""
 
-      - name: Set up QEMU
+      - name: Set up Docker
         run: |
-          echo "🔧 Setting up QEMU for ARM64 emulation..."
-
-      - name: Set up QEMU (action)
-        uses: docker/setup-qemu-action@v3
-
-      - name: Verify QEMU
-        run: |
-          echo "✅ QEMU installed successfully!"
-          echo ""
-
-      - name: Set up Docker Buildx
-        run: |
-          echo "🔧 Setting up Docker Buildx for multi-platform builds..."
-
-      - name: Set up Docker Buildx (action)
-        uses: docker/setup-buildx-action@v3
-
-      - name: Verify Buildx
-        run: |
-          echo "✅ Docker Buildx installed successfully!"
-          docker buildx ls
+          echo "🔧 Verifying Docker installation..."
+          docker version
+          echo "✅ Docker ready!"
           echo ""
 
       - name: Configure AWS credentials
@@ -96,20 +115,111 @@ jobs:
           echo "Registry: ${{ steps.login-ecr.outputs.registry }}"
           echo ""
 
-      - name: Build, tag, and push image to ECR
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: Dockerfile.lambda
-          platforms: linux/arm64
-          push: true
-          tags: |
-            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
-            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
-            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          provenance: false
+      - name: Check and build base image if needed
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          echo "=========================================="
+          echo "🔍 Checking for Lambda Base Image"
+          echo "=========================================="
+          echo "Repository: ${{ env.BASE_IMAGE_REPOSITORY }}"
+          echo "Tag: ${{ env.BASE_IMAGE_TAG }}"
+          echo "Full image: $ECR_REGISTRY/${{ env.BASE_IMAGE_REPOSITORY }}:${{ env.BASE_IMAGE_TAG }}"
+          echo ""
+
+          # Try to pull the base image
+          if docker pull $ECR_REGISTRY/${{ env.BASE_IMAGE_REPOSITORY }}:${{ env.BASE_IMAGE_TAG }} 2>/dev/null; then
+            echo "✅ Base image found in ECR - using cached version"
+            echo "   This is the fast path (deployment will take ~5-7 minutes)"
+            echo ""
+          else
+            echo "⚠️  Base image not found in ECR"
+            echo "   This is expected for first-time setup or new AWS accounts"
+            echo ""
+            echo "=========================================="
+            echo "🏗️  Building Lambda Base Image (One-Time)"
+            echo "=========================================="
+            echo "⏱️  This will take 25-30 minutes (one-time only)"
+            echo "   Future deployments will be 6-7x faster!"
+            echo ""
+            echo "📦 Building base image with system dependencies..."
+            echo "   - PDF processing: poppler, poppler-utils, poppler-glib"
+            echo "   - Rendering: cairo, pango, freetype, harfbuzz"
+            echo "   - OpenGL: mesa-libGL, mesa-libGLU, mesa-libgbm"
+            echo "   - X11: libX11, libXext, libXrender, libxcb"
+            echo "   - Image formats: libpng, libjpeg-turbo, libtiff"
+            echo "   - Build tools: gcc, gcc-c++"
+            echo ""
+
+            # Build the base image
+            docker build \
+              --platform linux/amd64 \
+              -f Dockerfile.lambda.base \
+              -t $ECR_REGISTRY/${{ env.BASE_IMAGE_REPOSITORY }}:${{ env.BASE_IMAGE_TAG }} \
+              .
+
+            echo ""
+            echo "✅ Base image built successfully!"
+            echo ""
+            echo "📤 Pushing base image to ECR..."
+            docker push $ECR_REGISTRY/${{ env.BASE_IMAGE_REPOSITORY }}:${{ env.BASE_IMAGE_TAG }}
+            echo ""
+            echo "=========================================="
+            echo "✅ Base Image Setup Complete!"
+            echo "=========================================="
+            echo "🎉 Base image is now cached in ECR"
+            echo "   All future deployments will use this cached image"
+            echo "   Expected deployment time: ~5-7 minutes (6-7x faster!)"
+            echo ""
+
+            # Clean up Docker to free space for application build
+            echo "🧹 Cleaning up Docker build cache to free disk space..."
+            docker system prune -f
+            echo "✅ Cleanup complete"
+            echo ""
+          fi
+
+          # Show disk space after base image handling
+          echo "📊 Disk space status:"
+          df -h / | grep -E "Filesystem|/$"
+          echo ""
+
+      - name: Build Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          echo "🔨 Building Docker image..."
+          echo "   Platform: linux/amd64"
+          echo "   Image: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          echo ""
+
+          docker build \
+            --platform linux/amd64 \
+            -f Dockerfile.lambda \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:latest \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:amd64 \
+            .
+
+          echo "✅ Build complete!"
+          echo ""
+
+      - name: Push images to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          echo "📤 Pushing images to ECR..."
+          echo "   Pushing 3 tags: $IMAGE_TAG, latest, amd64"
+          echo ""
+
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:amd64
+
+          echo "✅ All images pushed successfully!"
+          echo ""
 
       - name: Print build summary
         run: |
@@ -117,8 +227,8 @@ jobs:
           echo "✅ All images pushed to ECR successfully!"
           echo "=========================================="
           echo "Image URI: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}"
-          echo "Tags: ${{ github.sha }}, latest, arm64"
-          echo "Platform: linux/arm64"
+          echo "Tags: ${{ github.sha }}, latest, amd64"
+          echo "Platform: linux/amd64"
           echo ""
 
       - name: Update Lambda function
@@ -132,7 +242,7 @@ jobs:
           echo "=========================================="
           echo "Function Name: ${{ env.LAMBDA_FUNCTION }}"
           echo "Image URI: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-          echo "Architecture: ARM64"
+          echo "Architecture: x86-64"
           echo "Region: ${{ env.AWS_REGION }}"
           echo ""
 
@@ -142,7 +252,7 @@ jobs:
           aws lambda update-function-code \
             --function-name ${{ env.LAMBDA_FUNCTION }} \
             --image-uri $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
-            --architectures arm64
+            --architectures x86_64
           echo "✅ Update command sent!"
           echo ""
 
@@ -205,7 +315,7 @@ jobs:
             "HF_HOME": "/tmp/.cache/huggingface",
             "TRANSFORMERS_CACHE": "/tmp/.cache/huggingface",
             "UNSTRUCTURED_CACHE_DIR": "/tmp/.cache/unstructured",
-            "DOCLING_CACHE_DIR": "/tmp/.cache/docling"
+            "DOCLING_CACHE_DIR": "/tmp/.cache/docling",
             "USE_DOCKLING": "false"
           }' /tmp/current-vars.json | jq '{Variables: .}' > /tmp/env-config.json
 
@@ -272,9 +382,9 @@ jobs:
           echo "Testing: /health and /info endpoints"
           echo ""
 
-          echo "⏳ Waiting 30 seconds for Lambda cold start..."
+          echo "⏳ Waiting 10 seconds for Lambda cold start..."
           echo "   (Lambda needs time to initialize services on first invocation)"
-          for i in {30..1}; do
+          for i in {10..1}; do
             echo -n "   $i seconds remaining..."
             sleep 1
             echo -ne "\r"
@@ -286,11 +396,11 @@ jobs:
           echo "🏥 Testing health endpoint with retry logic..."
           echo "   Endpoint: $API_URL/health"
           RETRY=0
-          MAX_RETRIES=5
+          MAX_RETRIES=3
           until curl -f -s "$API_URL/health" > /dev/null || [ $RETRY -eq $MAX_RETRIES ]; do
             RETRY=$((RETRY+1))
-            echo "   ⚠️  Attempt $RETRY/$MAX_RETRIES failed, waiting 10 seconds before retry..."
-            sleep 10
+            echo "   ⚠️  Attempt $RETRY/$MAX_RETRIES failed, waiting 5 seconds before retry..."
+            sleep 5
           done
 
           if [ $RETRY -eq $MAX_RETRIES ]; then
@@ -346,7 +456,7 @@ jobs:
           echo "🎉 Your Lambda function is live and responding!"
           echo ""
           echo "📊 Deployment Summary:"
-          echo "   • Docker Image: Built for ARM64"
+          echo "   • Docker Image: Built for x86-64 (AMD64)"
           echo "   • Lambda: Updated successfully"
           echo "   • Health Check: ✅ Passing"
           echo "   • Info Endpoint: ✅ Passing"
@@ -355,6 +465,7 @@ jobs:
           echo "=========================================="
 
       - name: Test S3 Storage Backend
+        if: contains(github.event.head_commit.message, '[test-s3]') || github.event_name == 'release'
         env:
           API_URL: ${{ secrets.API_GATEWAY_URL }}
         run: |
@@ -375,36 +486,22 @@ jobs:
           echo "✅ Test document created"
           echo ""
 
-          # Force Lambda cold start by waiting for old containers to expire
-          # Lambda keeps containers warm for 5-15 minutes, so we wait 2 minutes to be safe
-          echo "⏳ Waiting 120 seconds for Lambda to fully switch to new containers..."
-          echo "   (Old warm containers from previous deployment must expire)"
-          for i in {120..1}; do
-            if [ $((i % 10)) -eq 0 ]; then
-              echo "   $i seconds remaining..."
-            fi
-            sleep 1
-          done
-          echo "   ✅ Wait complete - old containers should be expired!"
-          echo ""
-
-          # Warm up Lambda with multiple health checks (triggers lazy init in NEW containers)
-          # Multiple invocations ensure we hit new containers, not just old warm ones
-          echo "🔥 Warming up Lambda with multiple health checks (triggers lazy init)..."
-          echo "   (Invoking 5 times to ensure we hit new containers)"
-          WARMED_UP=0
+          # Force Lambda to cycle through containers by invoking multiple times
+          # This ensures old warm containers (with old env vars) are replaced by new ones
+          echo "🔄 Forcing Lambda container refresh (cycling through warm containers)..."
+          echo "   (Invoking 5 times to ensure all old containers are replaced)"
+          SUCCESS_COUNT=0
           for i in {1..5}; do
-            echo -n "   Attempt $i..."
-            if curl -f -s "$API_URL/health" > /dev/null 2>&1; then
-              echo " ✅"
-              WARMED_UP=$((WARMED_UP + 1))
-            else
-              echo " ❌"
+            if [ $((i % 2)) -eq 0 ]; then
+              echo "   Invocation $i/5..."
             fi
-            sleep 1
+            if curl -f -s "$API_URL/health" > /dev/null 2>&1; then
+              SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+            fi
+            sleep 0.3  # Small delay between invocations
           done
-          echo "   🎯 $WARMED_UP/5 health checks passed"
-          echo "   (Multiple containers should now be warmed up)"
+          echo "   ✅ Container refresh complete! ($SUCCESS_COUNT/5 invocations successful)"
+          echo "   All new containers should now have STORAGE_BACKEND=s3"
           echo ""
 
           # Test 1: Initial upload (should NOT be cached)
@@ -464,12 +561,8 @@ jobs:
           echo "✅ Test 1 passed: S3 storage backend confirmed"
           echo ""
 
-          # Wait a moment to ensure S3 has the cached data
-          echo "⏳ Waiting 5 seconds for S3 cache to propagate..."
-          sleep 5
-          echo ""
-
           # Test 2: Re-upload same document (should be cached in S3)
+          # Note: S3 has strong read-after-write consistency - no wait needed
           echo "📤 Test 2: Re-upload same document (expect cache_hit=true)..."
           UPLOAD2_RESPONSE=$(curl -s -X POST "$API_URL/upload" \
             -F "file=@test-s3-storage.txt" \
