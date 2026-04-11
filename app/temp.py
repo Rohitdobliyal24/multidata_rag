@@ -199,3 +199,5 @@ class RAGService:
         except Exception as e:
             raise Exception(f"RAG generation failed: {str(e)}")  
         
+
+        
